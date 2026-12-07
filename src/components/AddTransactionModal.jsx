@@ -15,23 +15,35 @@ export default function AddTransactionModal({ onClose, onSubmit, cards, defaultC
   const [date, setDate] = useState(defaultDate);
   const [time, setTime] = useState(defaultTime);
 
+  const [recurring, setRecurring] = useState(false);
+  const [recurrenceInterval, setRecurrenceInterval] = useState("monthly");
+  const [recurrenceEndDate, setRecurrenceEndDate] = useState("");
+
   const handleSubmit = () => {
     if (title && amount && cardId && date && time) {
       // Combine date and time into ISO string
       // Parse date and time components
       const [year, month, day] = date.split('-').map(Number);
       const [hours, minutes] = time.split(':').map(Number);
-      
+
       // Create date object with local date/time
       const dateTime = new Date(year, month - 1, day, hours, minutes, 0, 0);
-      
+
       onSubmit({
         cardId,
         title,
         type,
         category,
         amount: Number(amount),
-        date: dateTime.toISOString()
+        date: dateTime.toISOString(),
+        ...(recurring
+          ? {
+              recurring: true,
+              recurrenceInterval,
+              recurrenceEndDate: recurrenceEndDate || null,
+              recurrenceId: `${cardId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            }
+          : {}),
       });
       setTitle("");
       setAmount("");
@@ -39,6 +51,9 @@ export default function AddTransactionModal({ onClose, onSubmit, cards, defaultC
       setCategory("Markets");
       setDate(defaultDate);
       setTime(defaultTime);
+      setRecurring(false);
+      setRecurrenceInterval("monthly");
+      setRecurrenceEndDate("");
       onClose();
     }
   };
@@ -165,6 +180,46 @@ export default function AddTransactionModal({ onClose, onSubmit, cards, defaultC
               />
             </div>
           </div>
+        </div>
+
+        {/* Recurring transaction */}
+        <div className="mb-6 p-3 bg-gray-50 rounded-lg">
+          <label className="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={recurring}
+              onChange={(e) => setRecurring(e.target.checked)}
+              className="w-4 h-4 text-red-600 border-gray-300 rounded focus:ring-red-500 cursor-pointer"
+            />
+            <span className="text-sm font-medium text-gray-700">Recurring transaction</span>
+          </label>
+
+          {recurring && (
+            <div className="grid grid-cols-2 gap-3 mt-3">
+              <div>
+                <label className="block text-xs font-medium text-gray-600 mb-1">Repeat every</label>
+                <select
+                  value={recurrenceInterval}
+                  onChange={(e) => setRecurrenceInterval(e.target.value)}
+                  className="border border-gray-300 p-2 w-full rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                >
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="yearly">Yearly</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-600 mb-1">End date (optional)</label>
+                <input
+                  type="date"
+                  value={recurrenceEndDate}
+                  onChange={(e) => setRecurrenceEndDate(e.target.value)}
+                  className="border border-gray-300 p-2 w-full rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Buttons spanning full width */}

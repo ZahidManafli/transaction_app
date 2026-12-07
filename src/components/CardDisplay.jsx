@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 
-export default function CardDisplay({ card, onManageLimits, onManagePlans, onManageWishes, transactions = [] }) {
+export default function CardDisplay({ card, onManageLimits, onManageCategoryLimits, onManagePlans, onManageWishes, transactions = [] }) {
   // Extract last 4 digits
   const lastFourDigits = card.cardNumber.replace(/\s/g, "").slice(-4);
   const formattedBalance = Number(card.amount).toFixed(2).replace(".", ",");
@@ -10,7 +10,8 @@ export default function CardDisplay({ card, onManageLimits, onManagePlans, onMan
   const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   const currentLimit = card.limits?.find(l => l.month === currentMonthKey);
   const currentPlan = card.plans?.find(p => p.month === currentMonthKey);
-  
+  const currentCategoryLimits = (card.categoryLimits || []).filter(l => l.month === currentMonthKey);
+
   const currentMonthSpending = transactions
     .filter(t => {
       if (t.type !== "cost") return false;
@@ -21,7 +22,17 @@ export default function CardDisplay({ card, onManageLimits, onManagePlans, onMan
       return tMonthKey === currentMonthKey;
     })
     .reduce((sum, t) => sum + t.amount, 0);
-  
+
+  const categorySpending = (category) => transactions
+    .filter(t => {
+      if (t.type !== "cost" || t.category !== category) return false;
+      if (!t.isAffect) return false;
+      const tDate = new Date(t.date);
+      const tMonthKey = `${tDate.getFullYear()}-${String(tDate.getMonth() + 1).padStart(2, '0')}`;
+      return tMonthKey === currentMonthKey;
+    })
+    .reduce((sum, t) => sum + t.amount, 0);
+
   // Calculate current balance
   const currentBalance = Number(card.amount) || 0;
   
@@ -137,6 +148,53 @@ export default function CardDisplay({ card, onManageLimits, onManagePlans, onMan
         </div>
       )}
 
+      {/* Current Month Category Limits */}
+      {currentCategoryLimits.length > 0 && (
+        <div className="mt-4 w-full space-y-3">
+          {currentCategoryLimits.map((categoryLimit) => {
+            const spent = categorySpending(categoryLimit.category);
+            return (
+              <div key={categoryLimit.category} className="p-3 bg-gray-50 rounded-lg w-full">
+                <div className="text-sm font-medium text-gray-700 mb-1">
+                  {categoryLimit.category} — {formatMonthLabel(currentMonthKey)}
+                </div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs text-gray-600">Spent:</span>
+                  <span className={`text-sm font-semibold ${
+                    spent >= categoryLimit.amount
+                      ? "text-red-600"
+                      : spent >= categoryLimit.amount * 0.8
+                      ? "text-yellow-600"
+                      : "text-green-600"
+                  }`}>
+                    {spent.toFixed(2)} / {categoryLimit.amount.toFixed(2)} ₼
+                  </span>
+                </div>
+                <div className="w-full bg-gray-200 rounded-full h-2">
+                  <div
+                    className={`h-2 rounded-full transition-all ${
+                      spent >= categoryLimit.amount
+                        ? "bg-red-600"
+                        : spent >= categoryLimit.amount * 0.8
+                        ? "bg-yellow-500"
+                        : "bg-green-500"
+                    }`}
+                    style={{
+                      width: `${Math.min((spent / categoryLimit.amount) * 100, 100)}%`
+                    }}
+                  />
+                </div>
+                {spent >= categoryLimit.amount && (
+                  <div className="text-xs text-red-600 mt-1 font-medium">
+                    Limit exceeded!
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Current Month Plan Status */}
       {currentPlan && (
         <div className="mt-4 p-3 bg-blue-50 rounded-lg w-full border border-blue-200">
@@ -244,6 +302,14 @@ export default function CardDisplay({ card, onManageLimits, onManagePlans, onMan
           Manage Spending Limits
         </button>
       )}
+          {onManageCategoryLimits && (
+            <button
+              onClick={onManageCategoryLimits}
+              className="flex-1 px-4 py-2 bg-orange-100 text-orange-700 rounded-lg font-medium hover:bg-orange-200 transition-colors cursor-pointer text-sm"
+            >
+              Category Limits
+            </button>
+          )}
           {onManagePlans && (
             <button
               onClick={onManagePlans}

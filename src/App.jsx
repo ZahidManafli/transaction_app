@@ -25,6 +25,17 @@ import {
   deleteDoc,
 } from "firebase/firestore";
 import { exportToExcel, parseExcelFile, validateImportData, downloadTemplate } from "./services/excelService";
+import CardCategoryLimitModal from "./components/CardCategoryLimitModal";
+
+// Advances a date by one recurrence interval. Plain Date math (no date library).
+const addRecurrenceInterval = (date, interval) => {
+  const d = new Date(date);
+  if (interval === "daily") d.setDate(d.getDate() + 1);
+  else if (interval === "weekly") d.setDate(d.getDate() + 7);
+  else if (interval === "monthly") d.setMonth(d.getMonth() + 1);
+  else if (interval === "yearly") d.setFullYear(d.getFullYear() + 1);
+  return d;
+};
 
 export default function App() {
   const [cards, setCards] = useState([]);
@@ -34,6 +45,7 @@ export default function App() {
   const [showAddCard, setShowAddCard] = useState(false);
   const [showAddTx, setShowAddTx] = useState(false);
   const [showLimitModal, setShowLimitModal] = useState(false);
+  const [showCategoryLimitModal, setShowCategoryLimitModal] = useState(false);
   const [showPlanModal, setShowPlanModal] = useState(false);
   const [showWishModal, setShowWishModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -147,9 +159,15 @@ export default function App() {
               current_amount: updatedAmount 
             });
             
-            setCards((prev) => 
+            setCards((prev) =>
               prev.map((c) => (c.id === cardToUpdate.id ? { ...c, amount: updatedAmount } : c))
             );
+          }
+
+          // This transaction only ever matches the filter above once (isAffect
+          // flips to true right after), so this can't double-generate the chain.
+          if (tx.recurring) {
+            await scheduleNextRecurrence(tx);
           }
         }
 
@@ -247,6 +265,45 @@ export default function App() {
     }
   };
 
+  // Given a recurring transaction that just fired (was created now, or just had
+  // isAffect flipped to true by processScheduledTransactions), creates its next
+  // occurrence as a new scheduled (not-yet-affecting) transaction doc. The chain
+  // is self-perpetuating: each fired occurrence queues the one after it.
+  const scheduleNextRecurrence = async (tx) => {
+    if (!tx.recurring) return;
+
+    const nextDate = addRecurrenceInterval(tx.date, tx.recurrenceInterval);
+    if (tx.recurrenceEndDate && nextDate > new Date(tx.recurrenceEndDate)) return;
+
+    const nextTx = {
+      cardId: tx.cardId,
+      title: tx.title,
+      type: tx.type,
+      category: tx.category,
+      amount: tx.amount,
+      date: nextDate.toISOString(),
+      scheduled: true,
+      isAffect: false,
+      includeInExpected: true,
+      recurring: true,
+      recurrenceInterval: tx.recurrenceInterval,
+      recurrenceEndDate: tx.recurrenceEndDate,
+      recurrenceId: tx.recurrenceId,
+    };
+
+    try {
+      const result = await addTransactionToTable(nextTx);
+      if (result.error) throw result.error;
+
+      if (tx.cardId === selectedCardId) {
+        const stored = { id: result.id, ...nextTx };
+        setTransactions((prev) => [stored, ...prev].sort((a, b) => new Date(b.date) - new Date(a.date)));
+      }
+    } catch (err) {
+      console.error("Failed to schedule next recurrence", err);
+    }
+  };
+
   const addTransaction = async (tx) => {
     const txDate = new Date(tx.date);
     const now = new Date();
@@ -279,6 +336,37 @@ export default function App() {
 
           if (newTotalSpending > limit.amount) {
             const confirmMessage = `Warning: This transaction will exceed the monthly limit of ${limit.amount} ₼ for ${new Date(txDate.getFullYear(), txDate.getMonth()).toLocaleString("default", { month: "short", year: "numeric" })}.\n\nCurrent spending: ${currentMonthSpending.toFixed(2)} ₼\nAfter this transaction: ${newTotalSpending.toFixed(2)} ₼\nLimit: ${limit.amount} ₼\n\nDo you want to proceed?`;
+
+            if (!window.confirm(confirmMessage)) {
+              return; // User cancelled
+            }
+          }
+        }
+      }
+    }
+
+    // Check category limit if it's a cost transaction (only for current transactions)
+    if (tx.type === "cost" && !isFutureTransaction) {
+      const card = cards.find((c) => c.id === tx.cardId);
+      if (card && card.categoryLimits && card.categoryLimits.length > 0) {
+        const monthKey = `${txDate.getFullYear()}-${String(txDate.getMonth() + 1).padStart(2, "0")}`;
+        const categoryLimit = card.categoryLimits.find((l) => l.month === monthKey && l.category === tx.category);
+
+        if (categoryLimit) {
+          const currentCategorySpending = transactions
+            .filter((t) => {
+              if (t.cardId !== tx.cardId || t.type !== "cost" || t.category !== tx.category) return false;
+              if (!t.isAffect) return false;
+              const tDate = new Date(t.date);
+              const tMonthKey = `${tDate.getFullYear()}-${String(tDate.getMonth() + 1).padStart(2, "0")}`;
+              return tMonthKey === monthKey;
+            })
+            .reduce((sum, t) => sum + t.amount, 0);
+
+          const newCategoryTotal = currentCategorySpending + tx.amount;
+
+          if (newCategoryTotal > categoryLimit.amount) {
+            const confirmMessage = `Warning: This transaction will exceed the monthly "${tx.category}" limit of ${categoryLimit.amount} ₼ for ${new Date(txDate.getFullYear(), txDate.getMonth()).toLocaleString("default", { month: "short", year: "numeric" })}.\n\nCurrent ${tx.category} spending: ${currentCategorySpending.toFixed(2)} ₼\nAfter this transaction: ${newCategoryTotal.toFixed(2)} ₼\nLimit: ${categoryLimit.amount} ₼\n\nDo you want to proceed?`;
 
             if (!window.confirm(confirmMessage)) {
               return; // User cancelled
@@ -337,6 +425,10 @@ export default function App() {
           await updateDoc(doc(db, "cards", card.id), { current_amount: updatedAmount });
           setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, amount: updatedAmount } : c)));
         }
+      }
+
+      if (newTx.recurring) {
+        await scheduleNextRecurrence(newTx);
       }
     } catch (err) {
       console.error("Add transaction failed", err);
@@ -493,6 +585,7 @@ export default function App() {
                 card={selectedCard}
                 transactions={transactions.filter((t) => t.cardId === selectedCardId)}
                 onManageLimits={() => setShowLimitModal(true)}
+                onManageCategoryLimits={() => setShowCategoryLimitModal(true)}
                 onManagePlans={() => setShowPlanModal(true)}
                 onManageWishes={() => setShowWishModal(true)}
               />
@@ -560,6 +653,16 @@ export default function App() {
         <CardLimitModal
           card={selectedCard}
           onClose={() => setShowLimitModal(false)}
+          onUpdate={(updatedCard) => {
+            setCards(prev => prev.map(c => (c.id === updatedCard.id ? updatedCard : c)));
+          }}
+        />
+      )}
+
+      {showCategoryLimitModal && selectedCard && (
+        <CardCategoryLimitModal
+          card={selectedCard}
+          onClose={() => setShowCategoryLimitModal(false)}
           onUpdate={(updatedCard) => {
             setCards(prev => prev.map(c => (c.id === updatedCard.id ? updatedCard : c)));
           }}

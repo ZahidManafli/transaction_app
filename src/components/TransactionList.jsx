@@ -1,9 +1,36 @@
 import { useState, useMemo, useEffect } from "react";
 import { analyzeFinances, saveAnalysis, loadAnalysis } from "../services/mlAnalysis";
 
+// Same per-category colors used by getTransactionIcon below, so the pie chart's
+// palette matches the rest of the app. "Other" is given a distinct gray (already
+// used elsewhere in this file for axis labels) instead of reusing Markets' green,
+// so two adjacent legend entries are never visually identical.
+const CATEGORY_COLORS = {
+  Markets: "#10b981",
+  Transfers: "#dc2626",
+  Parking: "#3b82f6",
+  Salary: "#eab308",
+  Kredit: "#6366f1",
+  Enjoyment: "#a855f7",
+  Other: "#9ca3af",
+};
+
+// Basic trig helpers to hand-draw pie slices as SVG arc paths (no charting library).
+const polarToCartesian = (cx, cy, r, angleDeg) => {
+  const angleRad = ((angleDeg - 90) * Math.PI) / 180;
+  return { x: cx + r * Math.cos(angleRad), y: cy + r * Math.sin(angleRad) };
+};
+
+const describeArcSlice = (cx, cy, r, startAngle, endAngle) => {
+  const start = polarToCartesian(cx, cy, r, endAngle);
+  const end = polarToCartesian(cx, cy, r, startAngle);
+  const largeArcFlag = endAngle - startAngle <= 180 ? "0" : "1";
+  return `M ${cx} ${cy} L ${start.x} ${start.y} A ${r} ${r} 0 ${largeArcFlag} 0 ${end.x} ${end.y} Z`;
+};
+
 export default function TransactionList({ transactions, onDeleteTransaction, currentCard, onToggleIncludeInExpected }) {
   const [filter, setFilter] = useState("all"); // "daily", "weekly", "monthly", "all"
-  const [viewMode, setViewMode] = useState("list"); // "list" or "graph"
+  const [viewMode, setViewMode] = useState("list"); // "list", "graph", or "categories"
   const [transactionTab, setTransactionTab] = useState("current"); // "current", "scheduled", or "analysis"
   const [hoveredMonth, setHoveredMonth] = useState(null); // Index of hovered month
   const [hoveredDay, setHoveredDay] = useState(null); // Index of hovered day for daily graph
@@ -111,6 +138,32 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
   }, [filteredTransactions, transactionTab]);
 
   const formattedRevenue = totalRevenue.toFixed(2).replace(".", ",");
+
+  // Category spending breakdown for the "Categories" pie chart (current tab only).
+  // Only counts cost transactions that affect the balance, matching the convention
+  // the other graphs already use; respects the same period filter as the list/graph.
+  const categoryBreakdown = useMemo(() => {
+    if (transactionTab !== "current") return { slices: [], total: 0 };
+
+    const totalsByCategory = new Map();
+    filteredTransactions.forEach((tx) => {
+      if (tx.type !== "cost") return;
+      const category = tx.category || "Other";
+      totalsByCategory.set(category, (totalsByCategory.get(category) || 0) + tx.amount);
+    });
+
+    const total = Array.from(totalsByCategory.values()).reduce((sum, v) => sum + v, 0);
+    const slices = Array.from(totalsByCategory.entries())
+      .map(([category, amount]) => ({
+        category,
+        amount,
+        percent: total > 0 ? (amount / total) * 100 : 0,
+        color: CATEGORY_COLORS[category] || CATEGORY_COLORS.Other,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    return { slices, total };
+  }, [filteredTransactions, transactionTab]);
 
   // Calculate expected revenue for scheduled transactions (only include transactions with includeInExpected === true)
   // When a month is selected, include all transactions up to and including that month
@@ -1611,6 +1664,66 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     );
   };
 
+  const renderCategoryBreakdown = () => {
+    const { slices, total } = categoryBreakdown;
+
+    if (slices.length === 0) {
+      return <div className="text-center text-gray-500 py-8">No spending in this period</div>;
+    }
+
+    const size = 220;
+    const cx = size / 2;
+    const cy = size / 2;
+    const r = size / 2 - 4;
+
+    let cursorAngle = 0;
+    const arcs = slices.map((slice) => {
+      const sliceAngle = (slice.percent / 100) * 360;
+      const startAngle = cursorAngle;
+      const endAngle = cursorAngle + sliceAngle;
+      cursorAngle = endAngle;
+      return { ...slice, startAngle, endAngle };
+    });
+
+    return (
+      <div className="flex flex-col items-center gap-6 py-4 md:flex-row md:items-start md:justify-center">
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          {slices.length === 1 ? (
+            <circle cx={cx} cy={cy} r={r} fill={arcs[0].color} />
+          ) : (
+            arcs.map((slice) => (
+              <path
+                key={slice.category}
+                d={describeArcSlice(cx, cy, r, slice.startAngle, slice.endAngle)}
+                fill={slice.color}
+                stroke="#f9fafb"
+                strokeWidth="2"
+              />
+            ))
+          )}
+        </svg>
+
+        <div className="w-full max-w-xs space-y-2">
+          <div className="text-sm font-semibold text-gray-900 mb-2">
+            Total spending: {total.toFixed(2).replace(".", ",")} ₼
+          </div>
+          {slices.map((slice) => (
+            <div key={slice.category} className="flex items-center justify-between text-sm">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: slice.color }} />
+                <span className="text-gray-700 truncate">{slice.category}</span>
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                <span className="text-gray-500">{slice.percent.toFixed(1)}%</span>
+                <span className="font-medium text-gray-900">{slice.amount.toFixed(2)} ₼</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="bg-gray-50 rounded-xl p-5 flex flex-col h-[70rem]">
 
@@ -1679,11 +1792,23 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
           >
             Graph
           </button>
+          {transactionTab === "current" && (
+            <button
+              onClick={() => setViewMode("categories")}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                viewMode === "categories"
+                  ? "bg-red-600 text-white"
+                  : "bg-white text-gray-700 hover:bg-gray-100"
+              }`}
+            >
+              Categories
+            </button>
+          )}
         </div>
       )}
 
-      {/* Filter Buttons - Only show in list view and for current transactions */}
-      {viewMode === "list" && transactionTab === "current" && (
+      {/* Filter Buttons - Only show in list/categories view and for current transactions */}
+      {(viewMode === "list" || viewMode === "categories") && transactionTab === "current" && (
         <div className="flex gap-2 mb-4 flex-shrink-0">
           <button
             onClick={() => setFilter("daily")}
@@ -1829,6 +1954,8 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
           renderAnalysis()
         ) : viewMode === "graph" ? (
           renderGraph()
+        ) : viewMode === "categories" ? (
+          renderCategoryBreakdown()
         ) : (
           filteredTransactions.length === 0 ? (
             <div className="text-center text-gray-500 py-8">No transactions found</div>
@@ -1859,7 +1986,20 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
 
                   {/* Transaction Details */}
                   <div className="flex-1 min-w-0">
-                    <div className="font-semibold text-gray-900 text-base truncate">{tx.title}</div>
+                    <div className="font-semibold text-gray-900 text-base truncate flex items-center gap-2">
+                      {tx.title}
+                      {tx.recurring && (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 text-[10px] font-medium flex-shrink-0"
+                          title={`Repeats ${tx.recurrenceInterval}`}
+                        >
+                          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                            <path d="M17 1l4 4-4 4M3 11V9a4 4 0 014-4h14M7 23l-4-4 4-4M21 13v2a4 4 0 01-4 4H3"/>
+                          </svg>
+                          {tx.recurrenceInterval ? tx.recurrenceInterval.charAt(0).toUpperCase() + tx.recurrenceInterval.slice(1) : "Recurring"}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-gray-500 mt-1">
                       {transactionTab === "scheduled" ? (
                         <>

@@ -12,7 +12,7 @@ import Svg, { Line, Path, Circle, Text as SvgText } from "react-native-svg";
 import Icon from "./ui/Icon";
 import Button, { IconButton } from "./ui/Button";
 import Sheet from "./ui/Sheet";
-import { analyzeFinances, saveAnalysis, loadAnalysis } from "../services/mlAnalysis";
+import { analyzeFinances, saveAnalysis, loadAnalysis, detectAnomalies } from "../services/mlAnalysis";
 import { confirmAsync } from "../utils/confirm";
 import { colors, spacing, radius, fontSize, type, shadow, ripple } from "../styles/theme";
 
@@ -142,6 +142,9 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
   }, [transactions]);
 
   const activeTransactions = transactionTab === "current" ? currentTransactions : scheduledTransactions;
+
+  // Synchronous, cheap statistical check — doesn't need the "Analyze" button.
+  const anomalies = useMemo(() => detectAnomalies(currentTransactions), [currentTransactions]);
 
   const scheduledMonths = useMemo(() => {
     const monthSet = new Set();
@@ -325,6 +328,34 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
 
     return Array.from(dailyMap.values());
   }, [currentTransactions, scheduledTransactions, transactionTab, dailyYear, dailyMonth]);
+
+  // Calendar heatmap data — unlike dailyData above, this includes ALL cost
+  // categories (Salary/Kredit included) since the heatmap is about total daily
+  // spending intensity for pattern-spotting, not discretionary cash flow.
+  const heatmapData = useMemo(() => {
+    const dayTotals = new Map();
+    const daysInMonth = new Date(dailyYear, dailyMonth, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) dayTotals.set(day, 0);
+
+    currentTransactions.forEach((tx) => {
+      if (tx.type !== "cost") return;
+      const date = new Date(tx.date);
+      if (date.getFullYear() !== dailyYear || date.getMonth() + 1 !== dailyMonth) return;
+      const day = date.getDate();
+      dayTotals.set(day, (dayTotals.get(day) || 0) + tx.amount);
+    });
+
+    const firstWeekday = (new Date(dailyYear, dailyMonth - 1, 1).getDay() + 6) % 7; // Monday = 0
+    const maxAmount = Math.max(0, ...Array.from(dayTotals.values()));
+
+    return {
+      days: Array.from(dayTotals.entries()).map(([day, amount]) => ({ day, amount })),
+      firstWeekday,
+      maxAmount,
+    };
+  }, [currentTransactions, dailyYear, dailyMonth]);
+
+  const [selectedHeatmapDay, setSelectedHeatmapDay] = useState(null);
 
   const activeMonthlyData = transactionTab === "current" ? monthlyData : scheduledMonthlyData;
 
@@ -685,6 +716,44 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     }
   };
 
+  function renderAnomalies() {
+    const { categoryAnomalies, transactionAnomalies, hasAnomalies } = anomalies;
+
+    if (!hasAnomalies) {
+      return (
+        <View style={styles.anomalyOkBox}>
+          <Icon name="checkmark-circle" size={18} color={colors.green600} />
+          <Text style={styles.anomalyOkText}>No unusual spending detected this month.</Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={{ gap: spacing.sm }}>
+        <Text style={styles.sectionTitle}>Anomalies</Text>
+        {categoryAnomalies.map((a) => (
+          <View
+            key={`cat-${a.category}`}
+            style={[styles.anomalyCard, { borderColor: a.severity === "high" ? colors.red200 : colors.yellow100 }]}
+          >
+            <Icon
+              name="trending-up"
+              size={18}
+              color={a.severity === "high" ? colors.red600 : colors.yellow600}
+            />
+            <Text style={styles.anomalyText}>{a.message}</Text>
+          </View>
+        ))}
+        {transactionAnomalies.map((a) => (
+          <View key={`tx-${a.transactionId}`} style={[styles.anomalyCard, { borderColor: colors.yellow100 }]}>
+            <Icon name="warning-outline" size={18} color={colors.yellow600} />
+            <Text style={styles.anomalyText}>{a.message}</Text>
+          </View>
+        ))}
+      </View>
+    );
+  }
+
   function renderAnalysis() {
     if (analysisLoading) {
       return (
@@ -713,22 +782,25 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
 
     if (!analysisData) {
       return (
-        <View style={styles.centerPad}>
-          <View style={styles.analysisIconCircle}>
-            <Icon name="analytics-outline" size={30} color={colors.purple600} />
+        <ScrollView contentContainerStyle={{ gap: spacing.md, padding: spacing.xs }}>
+          {renderAnomalies()}
+          <View style={styles.centerPad}>
+            <View style={styles.analysisIconCircle}>
+              <Icon name="analytics-outline" size={30} color={colors.purple600} />
+            </View>
+            <Text style={styles.analysisEmptyTitle}>Local ML Analysis</Text>
+            <Text style={styles.analysisEmptyText}>
+              Analyze your spending patterns using a local statistical model. Runs entirely on your device — no API costs, full privacy.
+            </Text>
+            <Button
+              label={transactions.length === 0 ? "No transactions to analyze" : "Analyze My Finances"}
+              icon="sparkles-outline"
+              disabled={transactions.length === 0}
+              onPress={handleNewAnalysis}
+              style={transactions.length === 0 ? undefined : { backgroundColor: colors.purple600 }}
+            />
           </View>
-          <Text style={styles.analysisEmptyTitle}>Local ML Analysis</Text>
-          <Text style={styles.analysisEmptyText}>
-            Analyze your spending patterns using a local statistical model. Runs entirely on your device — no API costs, full privacy.
-          </Text>
-          <Button
-            label={transactions.length === 0 ? "No transactions to analyze" : "Analyze My Finances"}
-            icon="sparkles-outline"
-            disabled={transactions.length === 0}
-            onPress={handleNewAnalysis}
-            style={transactions.length === 0 ? undefined : { backgroundColor: colors.purple600 }}
-          />
-        </View>
+        </ScrollView>
       );
     }
 
@@ -745,6 +817,8 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
           </View>
           <IconButton name="refresh-outline" onPress={handleNewAnalysis} color={colors.purple700} background={colors.purple100} />
         </View>
+
+        {renderAnomalies()}
 
         <View style={styles.graphTypeRow}>
           <TabButton label="List" active={analysisViewMode === "list"} activeColor={colors.purple600} onPress={() => setAnalysisViewMode("list")} />
@@ -1054,6 +1128,105 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     );
   }
 
+  const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const HEATMAP_BUCKET_COLORS = [colors.gray100, "#fecaca", "#fca5a5", "#f87171", "#dc2626"];
+
+  function heatmapBucketColor(amount, maxAmount) {
+    if (amount <= 0 || maxAmount <= 0) return HEATMAP_BUCKET_COLORS[0];
+    const ratio = amount / maxAmount;
+    if (ratio > 0.75) return HEATMAP_BUCKET_COLORS[4];
+    if (ratio > 0.5) return HEATMAP_BUCKET_COLORS[3];
+    if (ratio > 0.25) return HEATMAP_BUCKET_COLORS[2];
+    return HEATMAP_BUCKET_COLORS[1];
+  }
+
+  function renderCalendarHeatmap() {
+    const { days, firstWeekday, maxAmount } = heatmapData;
+    const selectedDay = selectedHeatmapDay !== null ? days.find((d) => d.day === selectedHeatmapDay) : null;
+
+    return (
+      <ScrollView contentContainerStyle={styles.categoryBody}>
+        <View style={styles.dailySelectors}>
+          <OptionPicker
+            label="Year:"
+            valueLabel={String(dailyYear)}
+            options={availableYears.map((y) => ({ label: String(y), value: y }))}
+            onSelect={(y) => {
+              setDailyYear(y);
+              setSelectedHeatmapDay(null);
+            }}
+            isSelected={(v) => v === dailyYear}
+          />
+          <OptionPicker
+            label="Month:"
+            valueLabel={MONTH_NAMES[dailyMonth - 1]}
+            options={MONTH_NAMES.map((m, i) => ({ label: m, value: i + 1 }))}
+            onSelect={(m) => {
+              setDailyMonth(m);
+              setSelectedHeatmapDay(null);
+            }}
+            isSelected={(v) => v === dailyMonth}
+          />
+        </View>
+
+        {maxAmount <= 0 ? (
+          <View style={styles.emptyWrap}>
+            <Icon name="calendar-outline" size={38} color={colors.gray300} />
+            <Text style={styles.emptyText}>No spending in {MONTH_NAMES[dailyMonth - 1]} {dailyYear}</Text>
+          </View>
+        ) : (
+          <>
+            <View style={styles.heatmapWeekdayRow}>
+              {WEEKDAY_LABELS.map((w) => (
+                <Text key={w} style={styles.heatmapWeekdayLabel}>{w}</Text>
+              ))}
+            </View>
+            <View style={styles.heatmapGrid}>
+              {Array.from({ length: firstWeekday }).map((_, i) => (
+                <View key={`pad-${i}`} style={styles.heatmapCell} />
+              ))}
+              {days.map(({ day, amount }) => (
+                <Pressable
+                  key={day}
+                  style={[
+                    styles.heatmapCell,
+                    styles.heatmapDayCell,
+                    { backgroundColor: heatmapBucketColor(amount, maxAmount) },
+                    selectedHeatmapDay === day && styles.heatmapDayCellSelected,
+                  ]}
+                  onPress={() => setSelectedHeatmapDay(selectedHeatmapDay === day ? null : day)}
+                >
+                  <Text style={[styles.heatmapDayNumber, amount / maxAmount > 0.5 && styles.heatmapDayNumberLight]}>
+                    {day}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <View style={styles.heatmapLegendRow}>
+              <Text style={styles.heatmapLegendLabel}>Less</Text>
+              {HEATMAP_BUCKET_COLORS.map((c, i) => (
+                <View key={i} style={[styles.heatmapLegendSwatch, { backgroundColor: c }]} />
+              ))}
+              <Text style={styles.heatmapLegendLabel}>More</Text>
+            </View>
+
+            {selectedDay && (
+              <View style={styles.heatmapDetailBox}>
+                <Text style={styles.heatmapDetailTitle}>
+                  {MONTH_NAMES[dailyMonth - 1]} {selectedDay.day}, {dailyYear}
+                </Text>
+                <Text style={styles.heatmapDetailAmount}>
+                  {selectedDay.amount.toFixed(2)} {CURRENCY} spent
+                </Text>
+              </View>
+            )}
+          </>
+        )}
+      </ScrollView>
+    );
+  }
+
   function renderTransactionRow({ item: tx }) {
     const time = formatTime(tx.date);
     const category = tx.category || "Other";
@@ -1248,6 +1421,9 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
           {transactionTab === "current" && (
             <TabButton label="Categories" active={viewMode === "categories"} onPress={() => setViewMode("categories")} />
           )}
+          {transactionTab === "current" && (
+            <TabButton label="Calendar" active={viewMode === "calendar"} onPress={() => setViewMode("calendar")} />
+          )}
         </View>
       )}
 
@@ -1269,6 +1445,8 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
           renderGraph()
         ) : viewMode === "categories" && transactionTab === "current" ? (
           renderCategoryBreakdown()
+        ) : viewMode === "calendar" && transactionTab === "current" ? (
+          renderCalendarHeatmap()
         ) : (
           <FlatList
             data={filteredTransactions}
@@ -1624,6 +1802,79 @@ const styles = StyleSheet.create({
     width: 90,
     textAlign: "right",
   },
+  heatmapWeekdayRow: {
+    flexDirection: "row",
+    marginBottom: spacing.xs,
+  },
+  heatmapWeekdayLabel: {
+    flexBasis: "14.28%",
+    textAlign: "center",
+    fontSize: fontSize.xs,
+    color: colors.textMuted,
+    fontWeight: "600",
+  },
+  heatmapGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+  },
+  heatmapCell: {
+    flexBasis: "14.28%",
+    aspectRatio: 1,
+    padding: 3,
+  },
+  heatmapDayCell: {
+    borderRadius: radius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  heatmapDayCellSelected: {
+    borderWidth: 2,
+    borderColor: colors.primary600,
+  },
+  heatmapDayNumber: {
+    fontSize: fontSize.xs,
+    fontWeight: "600",
+    color: colors.textSecondary,
+  },
+  heatmapDayNumberLight: {
+    color: colors.white,
+  },
+  heatmapLegendRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.xs,
+    marginTop: spacing.lg,
+  },
+  heatmapLegendLabel: {
+    fontSize: fontSize.xs,
+    color: colors.textMuted,
+    marginHorizontal: spacing.xs,
+  },
+  heatmapLegendSwatch: {
+    width: 14,
+    height: 14,
+    borderRadius: radius.sm,
+  },
+  heatmapDetailBox: {
+    marginTop: spacing.lg,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    padding: spacing.md,
+    alignItems: "center",
+  },
+  heatmapDetailTitle: {
+    ...type.bodyMedium,
+    color: colors.textPrimary,
+  },
+  heatmapDetailAmount: {
+    fontSize: fontSize.md,
+    fontWeight: "700",
+    color: colors.red600,
+    marginTop: 2,
+  },
   txRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -1837,6 +2088,36 @@ const styles = StyleSheet.create({
   errorMessage: {
     color: colors.red600,
     fontSize: fontSize.sm,
+  },
+  anomalyOkBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    backgroundColor: colors.green50,
+    borderWidth: 1,
+    borderColor: colors.green200,
+    borderRadius: radius.lg,
+    padding: spacing.md,
+  },
+  anomalyOkText: {
+    flex: 1,
+    fontSize: fontSize.sm,
+    color: colors.green700,
+    fontWeight: "500",
+  },
+  anomalyCard: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: spacing.sm,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderRadius: radius.lg,
+    padding: spacing.md,
+  },
+  anomalyText: {
+    flex: 1,
+    fontSize: fontSize.sm,
+    color: colors.textPrimary,
   },
   analysisHeaderRow: {
     flexDirection: "row",

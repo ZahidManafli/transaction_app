@@ -64,6 +64,50 @@ export default function CardDisplay({ card, onManageLimits, onManageCategoryLimi
     return date.toLocaleString('default', { month: 'short' }) + ' ' + year;
   };
 
+  // "Safe to spend today" — how much can be spent per day until the next
+  // scheduled income, without dipping below this month's plan minimum or
+  // missing already-scheduled upcoming costs.
+  const safeToSpend = useMemo(() => {
+    const scheduledTx = transactions
+      .filter(t => t.scheduled === true && t.isAffect === false)
+      .map(t => ({ ...t, _date: new Date(t.date) }))
+      .filter(t => t._date > now)
+      .sort((a, b) => a._date - b._date);
+
+    const nextIncome = scheduledTx.find(t => t.type === "revenue");
+    const horizonEnd = nextIncome ? nextIncome._date : new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+    const daysUntilHorizon = Math.max(1, Math.ceil((horizonEnd - now) / (1000 * 60 * 60 * 24)));
+
+    const upcomingCosts = scheduledTx
+      .filter(t => t.type === "cost" && t._date <= horizonEnd)
+      .reduce((sum, t) => sum + t.amount, 0);
+
+    let safeToSpendTotal = Math.max(0, currentBalance - (currentPlan?.amount || 0) - upcomingCosts);
+    let limitedByLimit = false;
+
+    if (currentLimit) {
+      const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+      const daysLeftInMonth = Math.max(1, Math.ceil((endOfMonth - now) / (1000 * 60 * 60 * 24)));
+      const remainingLimitRoom = Math.max(0, currentLimit.amount - currentMonthSpending);
+      // Compare the two constraints on a common per-day basis; cap by whichever is tighter.
+      const limitPerDay = remainingLimitRoom / daysLeftInMonth;
+      const balancePerDay = safeToSpendTotal / daysUntilHorizon;
+      if (limitPerDay < balancePerDay) {
+        limitedByLimit = true;
+        safeToSpendTotal = Math.min(safeToSpendTotal, remainingLimitRoom);
+      }
+    }
+
+    return {
+      total: safeToSpendTotal,
+      perDay: safeToSpendTotal / daysUntilHorizon,
+      days: daysUntilHorizon,
+      horizonEnd,
+      hasNextIncome: !!nextIncome,
+      limitedByLimit,
+    };
+  }, [transactions, currentBalance, currentPlan, currentLimit, currentMonthSpending, now]);
+
   return (
     <div className="flex flex-col items-start mb-6">
       {/* CARD */}
@@ -105,6 +149,28 @@ export default function CardDisplay({ card, onManageLimits, onManageCategoryLimi
       {/* BALANCE */}
       <div className="text-5xl font-bold mt-4 text-gray-900">
         {formattedBalance} ₼
+      </div>
+
+      {/* Safe to Spend Today */}
+      <div className={`mt-4 p-4 rounded-lg w-full border ${
+        safeToSpend.total <= 0
+          ? "bg-red-50 border-red-200"
+          : safeToSpend.perDay < 5
+          ? "bg-amber-50 border-amber-200"
+          : "bg-green-50 border-green-200"
+      }`}>
+        <div className="text-xs font-medium text-gray-600 mb-1">Safe to spend today</div>
+        <div className={`text-3xl font-bold ${
+          safeToSpend.total <= 0 ? "text-red-600" : safeToSpend.perDay < 5 ? "text-amber-600" : "text-green-600"
+        }`}>
+          {safeToSpend.perDay.toFixed(2)} ₼<span className="text-base font-medium text-gray-500">/day</span>
+        </div>
+        <div className="text-xs text-gray-500 mt-1">
+          {safeToSpend.total.toFixed(2)} ₼ total {safeToSpend.hasNextIncome
+            ? `until your next scheduled income on ${safeToSpend.horizonEnd.toLocaleDateString()}`
+            : "until the end of this month"}
+          {safeToSpend.limitedByLimit && " · limited by your monthly spending limit"}
+        </div>
       </div>
 
       {/* Current Month Limit Status */}

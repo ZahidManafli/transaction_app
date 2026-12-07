@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { analyzeFinances, saveAnalysis, loadAnalysis } from "../services/mlAnalysis";
+import { analyzeFinances, saveAnalysis, loadAnalysis, detectAnomalies } from "../services/mlAnalysis";
 
 // Same per-category colors used by getTransactionIcon below, so the pie chart's
 // palette matches the rest of the app. "Other" is given a distinct gray (already
@@ -70,6 +70,10 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
 
   // Use appropriate transaction list based on active tab
   const activeTransactions = transactionTab === "current" ? currentTransactions : scheduledTransactions;
+
+  // Unusual-spending detection — cheap, synchronous statistics, so it's always
+  // fresh (unlike the ML analysis below, which only runs on demand).
+  const anomalies = useMemo(() => detectAnomalies(currentTransactions), [currentTransactions]);
 
   // Get unique months from scheduled transactions for dropdown
   const scheduledMonths = useMemo(() => {
@@ -364,6 +368,25 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     
     return Array.from(dailyMap.values());
   }, [currentTransactions, scheduledTransactions, transactionTab, dailyYear, dailyMonth]);
+
+  // Day-by-day cost totals for the Calendar heatmap. Unlike `dailyData` above,
+  // this intentionally includes ALL cost transactions (Salary is revenue so it
+  // never applies here anyway, but Kredit is NOT excluded) since the heatmap is
+  // about total daily spending intensity, not just discretionary cash flow.
+  const heatmapDailyCost = useMemo(() => {
+    const dailyMap = new Map();
+    const daysInMonth = new Date(dailyYear, dailyMonth, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      dailyMap.set(day, 0);
+    }
+    currentTransactions.forEach((tx) => {
+      if (tx.type !== "cost") return;
+      const date = new Date(tx.date);
+      if (date.getFullYear() !== dailyYear || date.getMonth() + 1 !== dailyMonth) return;
+      dailyMap.set(date.getDate(), (dailyMap.get(date.getDate()) || 0) + tx.amount);
+    });
+    return Array.from(dailyMap.entries()).map(([day, cost]) => ({ day, cost }));
+  }, [currentTransactions, dailyYear, dailyMonth]);
 
   // Get active monthly data based on tab
   const activeMonthlyData = transactionTab === "current" ? monthlyData : scheduledMonthlyData;
@@ -1146,6 +1169,64 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     );
   };
 
+  // Render the "unusual spending" section — always visible on the Analysis tab,
+  // independent of whether the user has run a full ML analysis.
+  const renderAnomalies = () => {
+    const { categoryAnomalies, transactionAnomalies, hasAnomalies } = anomalies;
+
+    return (
+      <div className="p-2 pb-0">
+        <h3 className="text-sm font-semibold text-gray-700 mb-2 flex items-center gap-2">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9333ea" strokeWidth="2">
+            <path d="M12 9v4M12 17h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
+          </svg>
+          Unusual Spending
+        </h3>
+
+        {!hasAnomalies ? (
+          <div className="bg-green-50 border border-green-200 rounded-lg p-3 mb-3 text-sm text-green-700">
+            No unusual spending detected this month.
+          </div>
+        ) : (
+          <div className="space-y-2 mb-3">
+            {categoryAnomalies.map((a, i) => (
+              <div
+                key={`cat-${i}`}
+                className={`rounded-lg p-3 border flex items-start gap-2 ${
+                  a.severity === "high"
+                    ? "bg-red-50 border-red-200 text-red-700"
+                    : "bg-amber-50 border-amber-200 text-amber-700"
+                }`}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 mt-0.5">
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="12" y1="8" x2="12" y2="12"/>
+                  <line x1="12" y1="16" x2="12.01" y2="16"/>
+                </svg>
+                <span className="text-sm">{a.message}</span>
+              </div>
+            ))}
+            {transactionAnomalies.map((a, i) => (
+              <div
+                key={`tx-${i}`}
+                className="rounded-lg p-3 border bg-amber-50 border-amber-200 text-amber-700 flex items-start gap-2"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 mt-0.5">
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="12" y1="8" x2="12" y2="12"/>
+                  <line x1="12" y1="16" x2="12.01" y2="16"/>
+                </svg>
+                <span className="text-sm">
+                  <span className="font-medium">{a.title}:</span> {a.message}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // Handle new analysis request
   const handleNewAnalysis = async () => {
     setAnalysisLoading(true);
@@ -1724,6 +1805,108 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
     );
   };
 
+  // GitHub-contributions-style calendar heatmap of daily spending intensity.
+  const renderCalendarHeatmap = () => {
+    const monthNames = ['January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'];
+    const weekdayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+    const maxCost = Math.max(0, ...heatmapDailyCost.map((d) => d.cost));
+    const bucketColor = (cost) => {
+      if (cost <= 0) return "bg-gray-100";
+      if (maxCost <= 0) return "bg-gray-100";
+      const ratio = cost / maxCost;
+      if (ratio > 0.8) return "bg-red-600";
+      if (ratio > 0.55) return "bg-red-400";
+      if (ratio > 0.3) return "bg-orange-300";
+      return "bg-amber-200";
+    };
+
+    // Align day 1 to its weekday column, Monday-first.
+    const firstWeekday = (new Date(dailyYear, dailyMonth - 1, 1).getDay() + 6) % 7; // 0=Mon..6=Sun
+    const leadingBlanks = Array.from({ length: firstWeekday });
+
+    return (
+      <div className="py-4">
+        <div className="flex gap-4 mb-4 justify-center items-center">
+          <div className="flex items-center gap-2">
+            <label className="text-sm font-medium text-gray-700">Year:</label>
+            <select
+              value={dailyYear}
+              onChange={(e) => setDailyYear(Number(e.target.value))}
+              className="border border-gray-300 p-2 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500 bg-white text-sm"
+            >
+              {availableYears.map(year => (
+                <option key={year} value={year}>{year}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <label className="text-sm font-medium text-gray-700">Month:</label>
+            <select
+              value={dailyMonth}
+              onChange={(e) => setDailyMonth(Number(e.target.value))}
+              className="border border-gray-300 p-2 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500 bg-white text-sm"
+            >
+              {monthNames.map((month, i) => (
+                <option key={i + 1} value={i + 1}>{month}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="max-w-md mx-auto">
+          <div className="grid grid-cols-7 gap-1.5 mb-1.5">
+            {weekdayLabels.map((label) => (
+              <div key={label} className="text-center text-xs text-gray-400 font-medium">{label}</div>
+            ))}
+          </div>
+          <div className="grid grid-cols-7 gap-1.5">
+            {leadingBlanks.map((_, i) => (
+              <div key={`blank-${i}`} />
+            ))}
+            {heatmapDailyCost.map(({ day, cost }) => (
+              <div
+                key={day}
+                className={`aspect-square rounded-md flex items-center justify-center text-xs cursor-default ${bucketColor(cost)} ${cost > maxCost * 0.55 ? "text-white" : "text-gray-600"}`}
+                onMouseEnter={(e) => {
+                  setHoveredDay(day - 1);
+                  setMousePosition({ x: e.clientX, y: e.clientY });
+                }}
+                onMouseMove={(e) => setMousePosition({ x: e.clientX, y: e.clientY })}
+                onMouseLeave={() => setHoveredDay(null)}
+              >
+                {day}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {hoveredDay !== null && heatmapDailyCost[hoveredDay] && (
+          <div
+            className="fixed bg-gray-900 text-white text-xs rounded-lg px-3 py-2 pointer-events-none z-50 shadow-lg"
+            style={{ left: `${mousePosition.x + 15}px`, top: `${mousePosition.y - 10}px` }}
+          >
+            <div className="font-semibold mb-0.5">
+              {monthNames[dailyMonth - 1]} {heatmapDailyCost[hoveredDay].day}, {dailyYear}
+            </div>
+            <div>Spent: <span className="font-semibold">{heatmapDailyCost[hoveredDay].cost.toFixed(2)} ₼</span></div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-center gap-2 mt-4 text-xs text-gray-500">
+          <span>Less</span>
+          <span className="w-3 h-3 rounded bg-gray-100" />
+          <span className="w-3 h-3 rounded bg-amber-200" />
+          <span className="w-3 h-3 rounded bg-orange-300" />
+          <span className="w-3 h-3 rounded bg-red-400" />
+          <span className="w-3 h-3 rounded bg-red-600" />
+          <span>More</span>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="bg-gray-50 rounded-xl p-5 flex flex-col h-[70rem]">
 
@@ -1802,6 +1985,18 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
               }`}
             >
               Categories
+            </button>
+          )}
+          {transactionTab === "current" && (
+            <button
+              onClick={() => setViewMode("calendar")}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                viewMode === "calendar"
+                  ? "bg-red-600 text-white"
+                  : "bg-white text-gray-700 hover:bg-gray-100"
+              }`}
+            >
+              Calendar
             </button>
           )}
         </div>
@@ -1951,11 +2146,16 @@ export default function TransactionList({ transactions, onDeleteTransaction, cur
 
       <div className="overflow-y-auto flex-1 min-h-0">
         {transactionTab === "analysis" ? (
-          renderAnalysis()
+          <>
+            {renderAnomalies()}
+            {renderAnalysis()}
+          </>
         ) : viewMode === "graph" ? (
           renderGraph()
         ) : viewMode === "categories" ? (
           renderCategoryBreakdown()
+        ) : viewMode === "calendar" ? (
+          renderCalendarHeatmap()
         ) : (
           filteredTransactions.length === 0 ? (
             <div className="text-center text-gray-500 py-8">No transactions found</div>

@@ -325,6 +325,116 @@ export const analyzeFinances = async (transactions) => {
   };
 };
 
+const mean = (values) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0);
+const stddev = (values, avg) => {
+  if (values.length < 2) return 0;
+  const variance = values.reduce((sum, v) => sum + (v - avg) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
+};
+
+/**
+ * Detect unusual spending — both category-level monthly spikes and
+ * individual outlier transactions, compared against each category's own
+ * history. Pure statistics, synchronous, never throws on sparse data.
+ */
+export const detectAnomalies = (transactions) => {
+  const categoryAnomalies = [];
+  const transactionAnomalies = [];
+
+  if (!transactions || transactions.length === 0) {
+    return { categoryAnomalies, transactionAnomalies, hasAnomalies: false };
+  }
+
+  const now = new Date();
+  const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+
+  const { monthlyData, categories } = extractFeatures(transactions);
+  const priorMonths = Object.keys(monthlyData)
+    .filter((m) => m !== currentMonthKey)
+    .sort();
+
+  // 1. Category-level monthly anomalies
+  categories.forEach((cat) => {
+    const priorCosts = priorMonths
+      .map((m) => monthlyData[m].categories[cat]?.cost || 0)
+      .filter((v) => v > 0);
+
+    if (priorCosts.length < 2) return; // not enough history for this category
+
+    const avg = mean(priorCosts);
+    const sd = stddev(priorCosts, avg);
+    const currentAmount = monthlyData[currentMonthKey]?.categories[cat]?.cost || 0;
+
+    if (currentAmount <= 5) return; // ignore noise
+
+    const threshold = sd > 0 ? avg + 1.5 * sd : avg * 1.5;
+    if (currentAmount > threshold) {
+      const highThreshold = sd > 0 ? avg + 2.5 * sd : avg * 2;
+      const deviationRatio = avg > 0 ? currentAmount / avg : 0;
+      const pctHigher = avg > 0 ? Math.round((currentAmount / avg - 1) * 100) : 0;
+
+      categoryAnomalies.push({
+        type: "category",
+        category: cat,
+        currentAmount,
+        averageAmount: avg,
+        deviationRatio,
+        severity: currentAmount > highThreshold ? "high" : "medium",
+        message: `${cat} spending this month (${currentAmount.toFixed(0)} ₼) is ${pctHigher}% higher than your usual ${avg.toFixed(0)} ₼/month.`,
+      });
+    }
+  });
+
+  // 2. Transaction-level outliers
+  const historicalByCategory = {};
+  transactions.forEach((tx) => {
+    if (tx.type !== "cost") return;
+    const date = new Date(tx.date);
+    if (isNaN(date.getTime())) return;
+    const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    if (monthKey === currentMonthKey) return;
+    const category = tx.category || "Other";
+    if (!historicalByCategory[category]) historicalByCategory[category] = [];
+    historicalByCategory[category].push(Number(tx.amount) || 0);
+  });
+
+  transactions.forEach((tx) => {
+    if (tx.type !== "cost") return;
+    const date = new Date(tx.date);
+    if (isNaN(date.getTime())) return;
+    const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    if (monthKey !== currentMonthKey) return;
+
+    const category = tx.category || "Other";
+    const history = historicalByCategory[category] || [];
+    if (history.length < 4) return; // not enough baseline
+
+    const avg = mean(history);
+    const sd = stddev(history, avg);
+    const amount = Number(tx.amount) || 0;
+    const threshold = sd > 0 ? avg + 2 * sd : avg * 2;
+
+    if (sd > 0 && amount > threshold) {
+      transactionAnomalies.push({
+        type: "transaction",
+        transactionId: tx.id,
+        category,
+        amount,
+        averageAmount: avg,
+        title: tx.title,
+        date: tx.date,
+        message: `This ${category} transaction (${amount.toFixed(0)} ₼) is unusually large compared to your typical ${avg.toFixed(0)} ₼.`,
+      });
+    }
+  });
+
+  return {
+    categoryAnomalies,
+    transactionAnomalies,
+    hasAnomalies: categoryAnomalies.length > 0 || transactionAnomalies.length > 0,
+  };
+};
+
 export const saveAnalysis = async (analysis) => {
   try {
     await AsyncStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(analysis));

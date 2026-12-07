@@ -104,6 +104,53 @@ export default function CardDisplay({
       ? colors.yellow600
       : colors.green600;
 
+  const safeToSpend = useMemo(() => {
+    const planReserve = currentPlan ? currentPlan.amount : 0;
+
+    const scheduledTx = transactions
+      .filter((t) => t.scheduled === true && t.isAffect === false)
+      .map((t) => ({ ...t, _date: new Date(t.date) }))
+      .filter((t) => t._date > now)
+      .sort((a, b) => a._date - b._date);
+
+    const nextIncome = scheduledTx.find((t) => t.type === "revenue");
+    const horizonEnd = nextIncome ? nextIncome._date : new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+    const daysUntilHorizon = Math.max(1, Math.ceil((horizonEnd - now) / (1000 * 60 * 60 * 24)));
+
+    const upcomingCosts = scheduledTx
+      .filter((t) => t.type === "cost" && t._date <= horizonEnd)
+      .reduce((sum, t) => sum + t.amount, 0);
+
+    let safeToSpendTotal = Math.max(0, currentBalance - planReserve - upcomingCosts);
+    let limitedByLimit = false;
+
+    if (currentLimit) {
+      const daysLeftInMonth = Math.max(
+        1,
+        Math.ceil((new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59) - now) / (1000 * 60 * 60 * 24))
+      );
+      const remainingLimitRoom = Math.max(0, currentLimit.amount - currentMonthSpending);
+      const limitPerDay = remainingLimitRoom / daysLeftInMonth;
+      const balancePerDayWithinMonth = safeToSpendTotal / daysUntilHorizon;
+      if (limitPerDay < balancePerDayWithinMonth) {
+        safeToSpendTotal = Math.min(safeToSpendTotal, remainingLimitRoom);
+        limitedByLimit = true;
+      }
+    }
+
+    const safeToSpendPerDay = safeToSpendTotal / daysUntilHorizon;
+
+    return { safeToSpendTotal, safeToSpendPerDay, daysUntilHorizon, horizonEnd, hasNextIncome: !!nextIncome, limitedByLimit };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [card.amount, card.plans, card.limits, transactions]);
+
+  const safeColor =
+    safeToSpend.safeToSpendTotal <= 0
+      ? colors.red600
+      : safeToSpend.safeToSpendPerDay < 10
+      ? colors.yellow600
+      : colors.green600;
+
   return (
     <View style={styles.container}>
       {/* CARD */}
@@ -128,6 +175,27 @@ export default function CardDisplay({
             </Text>
           </View>
         </View>
+      </View>
+
+      <View style={[styles.safeToSpendCard, { borderColor: safeColor }]}>
+        <View style={styles.safeToSpendHeaderRow}>
+          <Icon name="wallet-outline" size={16} color={safeColor} />
+          <Text style={styles.safeToSpendLabel}>Safe to spend today</Text>
+        </View>
+        <Text style={[styles.safeToSpendAmount, { color: safeColor }]}>
+          {safeToSpend.safeToSpendPerDay.toFixed(2)} ₼<Text style={styles.safeToSpendPerDay}>/day</Text>
+        </Text>
+        <Text style={styles.safeToSpendSub}>
+          {safeToSpend.safeToSpendTotal.toFixed(2)} ₼ total{" "}
+          {safeToSpend.hasNextIncome
+            ? `until your next scheduled income on ${safeToSpend.horizonEnd.toLocaleDateString("default", { month: "short", day: "numeric" })}`
+            : "until the end of this month"}
+        </Text>
+        {safeToSpend.limitedByLimit && (
+          <Text style={styles.safeToSpendNote}>
+            <Icon name="information-circle" size={12} color={colors.textSecondary} /> Limited by your monthly spending limit
+          </Text>
+        )}
       </View>
 
       {!!currentLimit && (
@@ -356,6 +424,41 @@ const styles = StyleSheet.create({
     fontSize: fontSize.lg,
     fontWeight: "600",
     color: "rgba(255,255,255,0.85)",
+  },
+  safeToSpendCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    borderWidth: 2,
+    padding: spacing.md,
+  },
+  safeToSpendHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    marginBottom: spacing.xs,
+  },
+  safeToSpendLabel: {
+    ...type.label,
+    color: colors.textSecondary,
+    textTransform: "none",
+  },
+  safeToSpendAmount: {
+    fontSize: 28,
+    fontWeight: "800",
+  },
+  safeToSpendPerDay: {
+    fontSize: fontSize.md,
+    fontWeight: "600",
+  },
+  safeToSpendSub: {
+    marginTop: 2,
+    fontSize: fontSize.xs,
+    color: colors.textSecondary,
+  },
+  safeToSpendNote: {
+    marginTop: spacing.xs,
+    fontSize: fontSize.xs,
+    color: colors.textSecondary,
   },
   statusCard: {
     backgroundColor: colors.surface,

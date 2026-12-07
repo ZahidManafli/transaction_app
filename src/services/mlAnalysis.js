@@ -498,6 +498,104 @@ export const analyzeFinances = async (transactions) => {
 };
 
 /**
+ * Mean and standard deviation of a numeric array.
+ */
+const meanStd = (values) => {
+  if (values.length === 0) return { mean: 0, std: 0 };
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length;
+  return { mean, std: Math.sqrt(variance) };
+};
+
+/**
+ * Detect unusual spending — both at the category/month level and at the
+ * individual-transaction level. Pure statistics, synchronous, never throws.
+ */
+export const detectAnomalies = (transactions) => {
+  const empty = { categoryAnomalies: [], transactionAnomalies: [], hasAnomalies: false };
+  if (!transactions || transactions.length === 0) return empty;
+
+  const { monthlyData, categories } = extractFeatures(transactions);
+  const months = Object.keys(monthlyData).sort();
+  if (months.length === 0) return empty;
+
+  const now = new Date();
+  const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const priorMonths = months.filter((m) => m !== currentMonthKey);
+
+  const categoryAnomalies = [];
+  categories.forEach((cat) => {
+    if (priorMonths.length < 2) return;
+    const priorCosts = priorMonths.map((m) => monthlyData[m].categories[cat]?.cost || 0);
+    const { mean, std } = meanStd(priorCosts);
+    const currentAmount = monthlyData[currentMonthKey]?.categories[cat]?.cost || 0;
+    if (currentAmount <= 5) return;
+
+    const threshold = std > 0 ? mean + 1.5 * std : mean * 1.5;
+    if (mean > 0 && currentAmount > threshold) {
+      const severity = currentAmount > (std > 0 ? mean + 2.5 * std : mean * 2) ? 'high' : 'medium';
+      const pctHigher = mean > 0 ? Math.round(((currentAmount - mean) / mean) * 100) : 0;
+      categoryAnomalies.push({
+        type: 'category',
+        category: cat,
+        currentAmount,
+        averageAmount: mean,
+        deviationRatio: mean > 0 ? currentAmount / mean : 0,
+        severity,
+        message: `${cat} spending this month (${currentAmount.toFixed(2)} ₼) is ${pctHigher}% higher than your usual ${mean.toFixed(2)} ₼/month.`,
+      });
+    }
+  });
+
+  // Per-transaction outliers, compared against each category's historical individual-transaction sizes.
+  const historicalByCategory = {};
+  transactions.forEach((tx) => {
+    if (tx.type !== 'cost') return;
+    const date = new Date(tx.date);
+    if (isNaN(date.getTime())) return;
+    const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    if (monthKey === currentMonthKey) return;
+    const cat = tx.category || 'Other';
+    (historicalByCategory[cat] ||= []).push(Number(tx.amount) || 0);
+  });
+
+  const transactionAnomalies = [];
+  transactions.forEach((tx) => {
+    if (tx.type !== 'cost') return;
+    const date = new Date(tx.date);
+    if (isNaN(date.getTime())) return;
+    const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    if (monthKey !== currentMonthKey) return;
+
+    const cat = tx.category || 'Other';
+    const history = historicalByCategory[cat] || [];
+    if (history.length < 4) return;
+
+    const { mean, std } = meanStd(history);
+    const amount = Number(tx.amount) || 0;
+    const threshold = std > 0 ? mean + 2 * std : mean * 1.75;
+    if (mean > 0 && amount > threshold) {
+      transactionAnomalies.push({
+        type: 'transaction',
+        transactionId: tx.id,
+        category: cat,
+        amount,
+        averageAmount: mean,
+        title: tx.title,
+        date: tx.date,
+        message: `This ${cat} transaction (${amount.toFixed(2)} ₼) is unusually large compared to your typical ${mean.toFixed(2)} ₼.`,
+      });
+    }
+  });
+
+  return {
+    categoryAnomalies,
+    transactionAnomalies,
+    hasAnomalies: categoryAnomalies.length > 0 || transactionAnomalies.length > 0,
+  };
+};
+
+/**
  * Save analysis to localStorage
  */
 export const saveAnalysis = (analysis) => {
